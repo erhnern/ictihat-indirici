@@ -3,6 +3,8 @@
 Tek sıra istek, en az 3 sn aralık, 429'da yavaşlar. 401/403/yönlendirme/captcha/HTML gelirse durur.
 Engel aşma yöntemi içermez. ictihat_bot.py ile aynı klasörde durmalıdır.
 """
+from __future__ import annotations
+
 import argparse, base64, hashlib, json, os, shutil, sys, time
 from datetime import date, datetime, timedelta
 from pathlib import Path
