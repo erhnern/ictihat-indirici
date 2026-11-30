@@ -1,0 +1,73 @@
+name: Ictihat indir
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      deneme:
+        description: "Deneme (her türden 3 karar, Drive'da Ictihat_deneme klasörüne)"
+        type: boolean
+        default: true
+      engeli_temizle:
+        description: "Önceki engel kaydını temizle (nedenini inceledikten sonra)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Tek sıra: hız sınırı nedeniyle aynı anda ikinci bir çalışma yapılmaz.
+concurrency:
+  group: ictihat-indir
+  cancel-in-progress: false
+
+jobs:
+  indir:
+    # Zamanlanmış çalışma, siz OTOMATIK=evet değişkenini ekleyene kadar kapalıdır.
+    if: github.event_name == 'workflow_dispatch' || vars.OTOMATIK == 'evet'
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    outputs:
+      devam: ${{ steps.bot.outputs.devam }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Gerekli programlar
+        run: |
+          pip install -q -r requirements.txt
+          curl -fsSL https://rclone.org/install.sh | sudo bash > /dev/null
+      - name: Drive bağlantısı
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          if [ -z "$RCLONE_CONF" ]; then
+            echo "::error::RCLONE_CONF secret'ı eksik. README'ye bakın."; exit 1
+          fi
+          mkdir -p ~/.config/rclone
+          printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
+          rclone lsd drive: --max-depth 1 > /dev/null
+      - name: İndir
+        id: bot
+        env:
+          DENEME: ${{ inputs.deneme }}
+          TEMIZLE: ${{ inputs.engeli_temizle }}
+        run: |
+          ek=""; hedef="drive:Ictihat"
+          if [ "$DENEME" = "true" ]; then ek="--deneme"; hedef="drive:Ictihat_deneme"; fi
+          if [ "$TEMIZLE" = "true" ]; then ek="$ek --engeli-temizle"; fi
+          python ictihat_bot.py --uzak "$hedef" --sure 320 $ek
+
+  devam:
+    needs: indir
+    if: needs.indir.outputs.devam == '1'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Sonraki turu başlat
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run indir.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f deneme=false
