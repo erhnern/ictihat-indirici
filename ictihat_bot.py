@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """2026 Yargıtay ve BAM (istinaf hukuk) kararlarını Adalet Bakanlığı Bedesten servisinden indirir.
 
+Yöntem: ay + daire pencereleri; her ayın sayısı servisin toplamıyla karşılaştırılır, daire
+aramasının getirmediği kararlar dairesiz genel aramayla tamamlanır.
+
 İlkeler: kendini tanıtan User-Agent, tek sıra, istekler arası en az 3 sn. 403, captcha veya
 beklenmeyen sayfa gelirse bot DURUR; engeli aşmaya çalışmaz.
 """
 from __future__ import annotations
 
-import argparse, base64, gzip, html, json, os, re, shutil, sqlite3, subprocess, sys, time
+import argparse, base64, gzip, hashlib, html, json, os, re, shutil, sqlite3, subprocess, sys, time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -16,6 +19,12 @@ TABAN = "https://bedesten.adalet.gov.tr/emsal-karar"
 TURLER = {"yargitay": "YARGITAYKARARI", "bam": "ISTINAFHUKUK"}
 TR = timezone(timedelta(hours=3))
 EN_AZ_ARALIK = 3.0
+EN_COK_ARALIK = 30.0
+BOL_ESIGI = 500  # bundan çok sonuçlu pencere ikiye bölünür (derin sayfalamadan kaçınmak için)
+# Başlangıç listesi; sonuçlarda görülen yeni daire adları kendiliğinden eklenir.
+YARGITAY_DAIRELERI = ([f"{i}. Hukuk Dairesi" for i in range(1, 24)]
+                      + [f"{i}. Ceza Dairesi" for i in range(1, 24)]
+                      + ["Hukuk Genel Kurulu", "Ceza Genel Kurulu", "Büyük Genel Kurulu"])
 
 
 class Engel(Exception):
@@ -30,6 +39,10 @@ class KayitHatasi(Exception):
     """Tek bir istek/belge hatalı."""
 
 
+class SuzgecCalismiyor(Exception):
+    """Servis daire süzgecini yok sayıyor."""
+
+
 def log(msg: str) -> None:
     print(f"{datetime.now(TR):%H:%M:%S} {msg}", flush=True)
 
@@ -41,6 +54,47 @@ def metne_cevir(ham: str) -> str:
     s = re.sub(r"[ \t\r]+", " ", s)
     s = re.sub(r" ?\n ?", "\n", s)
     return re.sub(r"\n{3,}", "\n\n", s).strip()
+
+
+# Yalnız yapısal izler ve sayfa başlığı aranır: kararda "captcha" ya da "hata" sözcüğünün
+# geçmesi onu çöp yapmaz; kısa karar da çöp değildir.
+_COP_YAPI = re.compile(
+    r"""<[a-z][^>]*\b(class\s*=\s*["'][^"']*\b(g-recaptcha|h-captcha|cf-turnstile)\b|data-sitekey\s*=)"""
+    r"""|grecaptcha\s*\.\s*(render|execute)\s*\("""
+    r"""|<[a-z][^>]*\bid\s*=\s*["']?isDisplayCaptcha\b[^>]*>\s*true""", re.I)
+_COP_BASLIK = re.compile(
+    r"<title[^>]*>[^<]*(captcha|access denied|request rejected|just a moment|forbidden|not found|"
+    r"service unavailable|bad gateway|internal server error|doğrulama|erişim engel|hata sayfası|"
+    r"\b(403|404|429|500|502|503)\b)[^<]*</title>", re.I)
+_COP_METIN = re.compile(
+    r"^(access denied|request rejected|the requested url was rejected|too many requests|"
+    r"service unavailable|bad gateway|internal server error|ben robot değilim|"
+    r"lütfen doğrulama)", re.I)
+
+
+def cop_nedeni(ham_html: str, metin: str) -> str | None:
+    """Karar yerine bot denetimi ya da hata sayfası geldiyse nedenini döndürür."""
+    if not metin:
+        return "metin boş"
+    if _COP_YAPI.search(ham_html):
+        return "doğrulama (captcha) sayfası"
+    if _COP_BASLIK.search(ham_html):
+        return "hata/engel sayfası başlığı"
+    if len(metin) < 600 and _COP_METIN.search(metin):
+        return "hata/engel metni"
+    return None
+
+
+def sade(s: str | None) -> str:
+    return " ".join((s or "").replace("İ", "i").replace("I", "ı").lower().split())
+
+
+def karar_anahtari(tur: str, k: dict, tarih: str) -> str | None:
+    """Olası mükerrerleri İŞARETLEMEK için (daire, esas, karar, tarih). Hiçbir kayıt silinmez."""
+    alan = [sade(k.get("birimAdi")), sade(k.get("esasNo")), sade(k.get("kararNo"))]
+    if not all(alan):
+        return None
+    return hashlib.sha256("|".join([tur, *alan, tarih]).encode()).hexdigest()[:20]
 
 
 def karar_tarihi(k: dict) -> date | None:
@@ -90,7 +144,7 @@ class Istemci:
                 if sinir >= 5:
                     raise Ara("Art arda 5 kez HTTP 429 (hız sınırı)")
                 ra = r.headers.get("Retry-After", "")
-                self.aralik = min(self.aralik * 1.25, 30)
+                self.aralik = min(self.aralik * 1.5, EN_COK_ARALIK)  # sert geri çekilme
                 self.basarili = 0
                 log(f"Hız sınırı; aralık {self.aralik:.1f} sn")
                 self.bekle(max(int(ra) if ra.isdigit() else 0, 60))
@@ -117,25 +171,32 @@ class Istemci:
             if meta.get("FMTY") == "ERROR":
                 raise KayitHatasi(str(meta.get("FMTE", "servis hatası"))[:200])
             self.basarili += 1
-            if self.basarili >= 100:  # 100 sorunsuz istekten sonra yavaşça eski hıza dön
+            if self.basarili >= 20:  # AIMD: hız küçük, sabit adımlarla artar; tabanı aşmaz
                 self.basarili = 0
-                self.aralik = max(self.taban, self.aralik * 0.9)
+                hiz = min(1 / self.taban, 1 / self.aralik + 0.01)
+                self.aralik = max(self.taban, 1 / hiz)
             return cevap.get("data") or {}
 
-    def ara(self, tur: str, gun1: date, gun2: date, sayfa: int, sorgu: str) -> dict:
-        return self.post("searchDocuments", {"paging": True, "data": {
-            "phrase": sorgu, "itemTypeList": [TURLER[tur]], "pageSize": 10, "pageNumber": sayfa,
-            "kararTarihiStart": f"{gun1.isoformat()}T00:00:00.000Z",
-            "kararTarihiEnd": f"{gun2.isoformat()}T23:59:59.999Z",
-            "sortFields": ["KARAR_TARIHI"], "sortDirection": "asc"}})
+    def ara(self, tur: str, gun1: date, gun2: date, sayfa: int, sorgu: str,
+            birim: str | None = None, yon: str = "asc") -> dict:
+        veri = {"phrase": sorgu, "itemTypeList": [TURLER[tur]], "pageSize": 10, "pageNumber": sayfa,
+                "kararTarihiStart": f"{gun1.isoformat()}T00:00:00.000Z",
+                "kararTarihiEnd": f"{gun2.isoformat()}T23:59:59.999Z",
+                "sortFields": ["KARAR_TARIHI"], "sortDirection": yon}
+        if birim:
+            veri["birimAdi"] = birim
+        return self.post("searchDocuments", {"paging": True, "data": veri})
 
 
 SEMA = """
 CREATE TABLE IF NOT EXISTS karar(id TEXT PRIMARY KEY, tur TEXT, tarih TEXT, kunye TEXT,
   indi INTEGER DEFAULT 0, deneme INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS karar_bekleyen ON karar(indi, tur, tarih);
-CREATE TABLE IF NOT EXISTS gun(tur TEXT, gun TEXT, tarandi TEXT, toplam INTEGER,
-  PRIMARY KEY(tur, gun));
+CREATE TABLE IF NOT EXISTS daire(tur TEXT, ad TEXT, PRIMARY KEY(tur, ad));
+CREATE TABLE IF NOT EXISTS pencere(tur TEXT, ay TEXT, daire TEXT, tarandi TEXT,
+  beklenen INTEGER, bulunan INTEGER, PRIMARY KEY(tur, ay, daire));
+CREATE TABLE IF NOT EXISTS gorulen(tur TEXT, ay TEXT, daire TEXT, id TEXT,
+  PRIMARY KEY(tur, ay, daire, id));
 CREATE TABLE IF NOT EXISTS ayar(ad TEXT PRIMARY KEY, deger TEXT);
 """
 
@@ -156,7 +217,14 @@ class Depo:
         if uzak:
             self._durumu_al()
         self.db = sqlite3.connect(self.dbyolu)
-        self.db.executescript(SEMA)
+        self.db.executescript(SEMA)  # eski sürümün karar tablosu ve ilerlemesi aynen kullanılır
+        self.db.executemany("INSERT OR IGNORE INTO daire VALUES('yargitay',?)",
+                            [(a,) for a in YARGITAY_DAIRELERI])
+        for tur, kunye in self.db.execute("SELECT tur, kunye FROM karar").fetchall():
+            ad = json.loads(kunye).get("birimAdi")
+            if ad:
+                self.db.execute("INSERT OR IGNORE INTO daire VALUES(?,?)", (tur, ad))
+        self.db.commit()
         self.tampon: dict[str, list[dict]] = {}
         self.sira = 0
 
@@ -183,7 +251,7 @@ class Depo:
         damga = datetime.now(TR).strftime("%Y%m%d-%H%M%S")
         for klasor, kayitlar in self.tampon.items():
             self.sira += 1
-            yol = self.cikti / klasor / f"{damga}-{self.sira:04d}.jsonl.gz"
+            yol = self.cikti / klasor / f"{damga}-{self.sira:04d}-{os.urandom(3).hex()}.jsonl.gz"
             yol.parent.mkdir(parents=True, exist_ok=True)
             with gzip.open(yol, "wt", encoding="utf-8") as f:
                 for k in kayitlar:
@@ -222,46 +290,176 @@ def sorgu_belirle(ist: Istemci, bas: date, bit: date) -> str:
     return "karar"
 
 
-def gunu_listele(ist: Istemci, depo: Depo, tur: str, gun: date, sorgu: str, yil: int) -> None:
-    gorulen: set[str] = set()
-    sayfa, toplam = 1, 0
-    while True:
-        veri = ist.ara(tur, gun, gun, sayfa, sorgu)
-        liste = veri.get("emsalKararList") or []
-        toplam = veri.get("total", 0)
-        yeni = 0
-        for k in liste:
-            kid, t = str(k.get("documentId") or ""), karar_tarihi(k)
-            if not kid or t is None:
-                continue
-            if abs((t - gun).days) > 1:
-                raise Ara("Tarih süzgeci beklendiği gibi çalışmıyor; istek biçimi değişmiş olabilir")
-            if kid not in gorulen:
-                gorulen.add(kid)
-                yeni += 1
-            if t.year == yil:
-                depo.db.execute("INSERT OR IGNORE INTO karar(id,tur,tarih,kunye) VALUES(?,?,?,?)",
-                                (kid, tur, t.isoformat(), json.dumps(k, ensure_ascii=False)))
-        if not liste or not yeni or len(gorulen) >= toplam:
+GENEL = ""  # dairesiz genel arama
+
+
+def sayfayi_isle(depo: Depo, tur: str, ay: str, daire: str, liste: list, gun1: date, gun2: date,
+                 yil: int) -> int:
+    """Sonuç sayfasını kaydeder; bu pencerede ilk kez görülen kimlik sayısını döndürür."""
+    yeni = 0
+    for k in liste:
+        kid, t = str(k.get("documentId") or ""), karar_tarihi(k)
+        if not kid or t is None:
+            continue
+        if not gun1 - timedelta(days=1) <= t <= gun2 + timedelta(days=1):
+            raise Ara("Tarih süzgeci beklendiği gibi çalışmıyor; istek biçimi değişmiş olabilir")
+        if daire and sade(k.get("birimAdi")) != sade(daire):
+            raise SuzgecCalismiyor(f"'{daire}' istendi, '{k.get('birimAdi')}' geldi")
+        yeni += depo.db.execute("INSERT OR IGNORE INTO gorulen VALUES(?,?,?,?)",
+                                (tur, ay, daire, kid)).rowcount
+        if k.get("birimAdi"):
+            depo.db.execute("INSERT OR IGNORE INTO daire VALUES(?,?)", (tur, k["birimAdi"]))
+        if t.year == yil:
+            depo.db.execute("INSERT OR IGNORE INTO karar(id,tur,tarih,kunye) VALUES(?,?,?,?)",
+                            (kid, tur, t.isoformat(), json.dumps(k, ensure_ascii=False)))
+    return yeni
+
+
+def pencereyi_listele(ist: Istemci, depo: Depo, tur: str, ay: str, daire: str, gun1: date,
+                      gun2: date, sorgu: str, yil: int, hedef: int | None = None) -> None:
+    """Pencereyi listeler; büyükse tarihçe böler, eksik kalırsa ters sırayla bir kez daha tarar.
+
+    hedef verilirse (genel tamamlama) ayda o kadar farklı kimlik görülünce erken durur.
+    """
+    def ayda_gorulen() -> int:
+        return depo.db.execute("SELECT COUNT(DISTINCT id) FROM gorulen WHERE tur=? AND ay=?",
+                               (tur, ay)).fetchone()[0]
+
+    if hedef is not None and ayda_gorulen() >= hedef:
+        return
+    pencerede: set[str] = set()
+    for yon in ("asc", "desc"):
+        sayfa = 1
+        while True:
+            veri = ist.ara(tur, gun1, gun2, sayfa, sorgu, daire or None, yon)
+            liste, toplam = veri.get("emsalKararList") or [], veri.get("total", 0)
+            sayfayi_isle(depo, tur, ay, daire, liste, gun1, gun2, yil)
+            if sayfa == 1 and yon == "asc" and toplam > BOL_ESIGI and gun1 < gun2:
+                orta = gun1 + (gun2 - gun1) // 2
+                for a, z in ((orta + timedelta(days=1), gun2), (gun1, orta)):
+                    pencereyi_listele(ist, depo, tur, ay, daire, a, z, sorgu, yil, hedef)
+                return
+            onceki = len(pencerede)
+            pencerede.update(str(k.get("documentId")) for k in liste if k.get("documentId"))
+            depo.db.commit()
+            if len(pencerede) >= toplam or not liste:
+                return
+            if hedef is not None and ayda_gorulen() >= hedef:
+                return
+            if len(pencerede) == onceki and yon == "asc":
+                break
+            if sayfa * 10 >= toplam:
+                break
+            sayfa += 1
+
+
+def ay_pencereleri(yil: int, bugun: date) -> list[tuple[str, date, date]]:
+    """Bitişik, çakışmayan pencereler (yeniden eskiye). Saat dilimi kayması için yılın iki
+    ucunda birer günlük ek pencere vardır; yıl dışındaki kararlar kaydedilmez."""
+    sonuc = [(f"{yil - 1}-12-31", date(yil - 1, 12, 31), date(yil - 1, 12, 31))]
+    for ay in range(1, 13):
+        a = date(yil, ay, 1)
+        if a > bugun:
             break
-        sayfa += 1
-    if len(gorulen) >= toplam:
-        depo.db.execute("INSERT OR REPLACE INTO gun VALUES(?,?,?,?)",
-                        (tur, gun.isoformat(), datetime.now(TR).isoformat(), toplam))
-    else:
-        log(f"UYARI: {tur} {gun}: {toplam} sonuçtan {len(gorulen)} tanesi listelendi; "
-            "gün sonra yeniden taranacak.")
+        z = (date(yil + 1, 1, 1) if ay == 12 else date(yil, ay + 1, 1)) - timedelta(days=1)
+        sonuc.append((f"{yil}-{ay:02d}", a, min(z, bugun)))
+    if bugun >= date(yil + 1, 1, 1):
+        sonuc.append((f"{yil + 1}-01-01", date(yil + 1, 1, 1), date(yil + 1, 1, 1)))
+    return sonuc[::-1]
+
+
+def vadesi_geldi(satir, gun2: date, bugun: date) -> bool:
+    if not satir:
+        return True
+    tarandi, beklenen, bulunan = satir
+    gecen = datetime.now(TR) - datetime.fromisoformat(tarandi)
+    # Kararlar sonradan yayımlanabiliyor: yakın aylar ve eksik kalanlar her gün, diğerleri 30 günde bir.
+    yakin = (bugun - gun2).days <= 60 or bulunan < beklenen
+    return gecen > (timedelta(hours=22) if yakin else timedelta(days=30))
+
+
+def pencere_satiri(depo: Depo, tur: str, ay: str, daire: str):
+    return depo.db.execute("SELECT tarandi,beklenen,bulunan FROM pencere "
+                           "WHERE tur=? AND ay=? AND daire=?", (tur, ay, daire)).fetchone()
+
+
+def pencere_yaz(depo: Depo, tur: str, ay: str, daire: str, beklenen: int, bulunan: int) -> None:
+    depo.db.execute("INSERT OR REPLACE INTO pencere VALUES(?,?,?,?,?,?)",
+                    (tur, ay, daire, datetime.now(TR).isoformat(), beklenen, bulunan))
     depo.db.commit()
 
 
-def taranmali(depo: Depo, tur: str, gun: date, bugun: date) -> bool:
-    r = depo.db.execute("SELECT tarandi FROM gun WHERE tur=? AND gun=?",
-                        (tur, gun.isoformat())).fetchone()
-    if not r:
-        return True
-    gecen = datetime.now(TR) - datetime.fromisoformat(r[0])
-    # Kararlar sonradan yayımlanabiliyor: son 60 gün her gün, eskiler 30 günde bir.
-    return gecen > (timedelta(hours=22) if (bugun - gun).days <= 60 else timedelta(days=30))
+def ayi_tara(ist: Istemci, depo: Depo, tur: str, ay: str, gun1: date, gun2: date, sorgu: str,
+             yil: int, sayac: dict, parti: int, bugun: date) -> None:
+    """1) daire keşfi  2) daire daire tarama  3) servisin ay toplamıyla uzlaştırma."""
+    if not vadesi_geldi(pencere_satiri(depo, tur, ay, "*"), gun2, bugun):
+        return
+    toplam = 0
+    for yon in ("asc", "desc"):  # keşif: ayın iki ucundaki daire adları
+        for sayfa in range(1, 4):
+            veri = ist.ara(tur, gun1, gun2, sayfa, sorgu, yon=yon)
+            toplam = veri.get("total", 0)
+            sayfayi_isle(depo, tur, ay, GENEL, veri.get("emsalKararList") or [], gun1, gun2, yil)
+            if sayfa * 10 >= toplam:
+                break
+        if toplam <= 30:
+            break
+    depo.db.commit()
+
+    def say() -> int:
+        return depo.db.execute("SELECT COUNT(DISTINCT id) FROM gorulen WHERE tur=? AND ay=?",
+                               (tur, ay)).fetchone()[0]
+
+    daireler = [r[0] for r in depo.db.execute("SELECT ad FROM daire WHERE tur=? ORDER BY ad", (tur,))]
+    if toplam > say() and tur not in sayac["suzgecsiz"]:
+        for daire in daireler:
+            if not vadesi_geldi(pencere_satiri(depo, tur, ay, daire), gun2, bugun):
+                continue
+            try:
+                ilk = ist.ara(tur, gun1, gun2, 1, sorgu, daire)
+                sayfayi_isle(depo, tur, ay, daire, ilk.get("emsalKararList") or [], gun1, gun2, yil)
+                beklenen = ilk.get("total", 0)
+                if beklenen > len(ilk.get("emsalKararList") or []):
+                    pencereyi_listele(ist, depo, tur, ay, daire, gun1, gun2, sorgu, yil)
+            except SuzgecCalismiyor as e:
+                log(f"UYARI: {tur} daire süzgeci çalışmıyor ({e}); bu çalışmada genel arama kullanılacak.")
+                sayac["suzgecsiz"].add(tur)
+                break
+            except KayitHatasi as e:
+                log(f"UYARI: {tur} {ay} '{daire}' araması reddedildi: {e}")
+                continue
+            bulunan = depo.db.execute(
+                "SELECT COUNT(*) FROM gorulen WHERE tur=? AND ay=? AND daire=?",
+                (tur, ay, daire)).fetchone()[0]
+            pencere_yaz(depo, tur, ay, daire, beklenen, bulunan)
+            bekleyenleri_indir(ist, depo, sayac, parti, None, tur)
+
+    if say() < toplam:  # daire aramasının getirmedikleri
+        log(f"{tur} {ay}: daire aramaları sonrası {say()}/{toplam}; genel aramayla tamamlanıyor.")
+        pencereyi_listele(ist, depo, tur, ay, GENEL, gun1, gun2, sorgu, yil, hedef=toplam)
+    bulunan = say()
+    pencere_yaz(depo, tur, ay, "*", toplam, bulunan)
+    if bulunan < toplam:
+        log(f"UYARI: {tur} {ay} EKSİK: servis {toplam}, listelenen {bulunan}")
+    else:
+        log(f"{tur} {ay}: sayı tuttu ({bulunan}/{toplam})")
+    bekleyenleri_indir(ist, depo, sayac, parti, None, tur)
+    if bulunan >= toplam:
+        # Sonraki yeniden taramada sayım sıfırdan yapılsın (kaldırılan kayıtlar eksiği gizlemesin).
+        depo.db.execute("DELETE FROM gorulen WHERE tur=? AND ay=?", (tur, ay))
+        depo.db.commit()
+
+
+def daire_suzgeci_dene(ist: Istemci, tur: str, ilk: date, son: date, sorgu: str, ornek: dict) -> bool:
+    ad = ornek.get("birimAdi")
+    if not ad:
+        return False
+    veri = ist.ara(tur, ilk, son, 1, sorgu, ad)
+    liste = veri.get("emsalKararList") or []
+    tamam = bool(liste) and all(sade(k.get("birimAdi")) == sade(ad) for k in liste)
+    log(f"{tur}: daire süzgeci {'ÇALIŞIYOR' if tamam else 'ÇALIŞMIYOR'} "
+        f"(örnek: {ad}, sonuç: {veri.get('total')})")
+    return tamam
 
 
 def bekleyenleri_indir(ist: Istemci, depo: Depo, sayac: dict, parti: int, sinir: int | None,
@@ -270,9 +468,11 @@ def bekleyenleri_indir(ist: Istemci, depo: Depo, sayac: dict, parti: int, sinir:
         "SELECT id,tarih,kunye FROM karar WHERE indi=0 AND deneme<5 AND tur=? "
         "ORDER BY tarih DESC", (tur,)).fetchall()
     tamponda = {k["id"] for liste in depo.tampon.values() for k in liste}
-    satirlar = [r for r in satirlar if r[0] not in tamponda]
-    ust_uste = 0
+    denenen = sayac.setdefault("denenen", set())
+    satirlar = [r for r in satirlar if r[0] not in tamponda and r[0] not in denenen]
+    ust_uste = cop_ust_uste = 0
     for kid, tarih, kunye in satirlar[:sinir]:
+        denenen.add(kid)
         try:
             veri = ist.post("getDocumentContent", {"data": {"documentId": kid}})
             if not veri.get("content"):
@@ -293,9 +493,22 @@ def bekleyenleri_indir(ist: Istemci, depo: Depo, sayac: dict, parti: int, sinir:
                  "esas_no": k.get("esasNo"), "karar_no": k.get("kararNo"),
                  "kesinlesme": k.get("kesinlesmeDurumu"),
                  "kaynak": f"https://mevzuat.adalet.gov.tr/ictihat/{kid}",
-                 "mime": mime, "indirildi": datetime.now(TR).isoformat(timespec="seconds")}
+                 "mime": mime, "indirildi": datetime.now(TR).isoformat(timespec="seconds"),
+                 "mukerrer_anahtari": karar_anahtari(tur, k, tarih)}
         if "html" in mime:
-            kayit["metin"] = metne_cevir(ham.decode("utf-8", "replace"))
+            ham_html = ham.decode("utf-8", "replace")
+            kayit["metin"] = metne_cevir(ham_html)
+            neden = cop_nedeni(ham_html, kayit["metin"])
+            if neden:  # "indirildi" sayılmaz, sonraki çalışmada yeniden denenir
+                sayac["cop"] += 1
+                cop_ust_uste += 1
+                if cop_ust_uste >= 5:
+                    raise Engel(f"art arda 5 karar yerine {neden} geldi")
+                depo.db.execute("UPDATE karar SET deneme=deneme+1 WHERE id=?", (kid,))
+                log(f"Şüpheli içerik {kid}: {neden}")
+                continue
+            cop_ust_uste = 0
+            kayit["metin_sha256"] = hashlib.sha256(kayit["metin"].encode()).hexdigest()
         else:
             kayit["ham_base64"] = veri["content"]
         depo.ekle(tur, kayit)
@@ -322,24 +535,33 @@ def calistir(ist: Istemci, depo: Depo, yil: int, turler: list[str], sayac: dict,
                                 (str(k["documentId"]), tur, t.isoformat(),
                                  json.dumps(k, ensure_ascii=False)))
             bekleyenleri_indir(ist, depo, sayac, parti, 3, tur)
+            liste = veri.get("emsalKararList") or []
+            if liste:
+                daire_suzgeci_dene(ist, tur, ilk, son, sorgu, liste[0])
         return
     for tur in turler:  # önce kalan kuyruk
         bekleyenleri_indir(ist, depo, sayac, parti, None, tur)
-    # Saat dilimi kayması için pencere bir gün önceden başlar; yıl dışındakiler elenir.
-    gun = min(date(yil + 1, 1, 1), bugun)
-    while gun >= ilk - timedelta(days=1):
+    for ay, gun1, gun2 in ay_pencereleri(yil, bugun):
         for tur in turler:
-            if taranmali(depo, tur, gun, bugun):
-                gunu_listele(ist, depo, tur, gun, sorgu, yil)
-                bekleyenleri_indir(ist, depo, sayac, parti, None, tur)
-        gun -= timedelta(days=1)
+            ayi_tara(ist, depo, tur, ay, gun1, gun2, sorgu, yil, sayac, parti, bugun)
 
 
 def ozet(depo: Depo, sayac: dict, sonuc: str) -> str:
-    satir = [f"Sonuç: {sonuc}", f"Bu çalışmada indirilen: {sayac['indirilen']}, hata: {sayac['hata']}"]
+    satir = [f"Sonuç: {sonuc}", f"Bu çalışmada indirilen: {sayac['indirilen']}, "
+             f"hata: {sayac['hata']}, şüpheli içerik: {sayac['cop']}"]
     for tur, top, indi, atlanan in depo.db.execute(
             "SELECT tur, COUNT(*), SUM(indi), SUM(indi=0 AND deneme>=5) FROM karar GROUP BY tur"):
         satir.append(f"{tur}: listelenen {top}, indirilen {indi}, 5 hatadan sonra atlanan {atlanan}")
+    for tur, ay, beklenen, bulunan in depo.db.execute(
+            "SELECT tur, ay, beklenen, bulunan FROM pencere WHERE daire='*' AND bulunan<beklenen "
+            "ORDER BY tur, ay"):
+        satir.append(f"EKSİK PENCERE {tur} {ay}: servis {beklenen}, listelenen {bulunan}")
+    anahtarlar: dict[str, int] = {}
+    for tur, tarih, kunye in depo.db.execute("SELECT tur, tarih, kunye FROM karar"):
+        a = karar_anahtari(tur, json.loads(kunye), tarih)
+        if a:
+            anahtarlar[a] = anahtarlar.get(a, 0) + 1
+    satir.append(f"Olası mükerrer grubu (silinmedi): {sum(n > 1 for n in anahtarlar.values())}")
     return "\n".join(satir)
 
 
@@ -366,7 +588,7 @@ def main(argv=None) -> int:
         log(f"Önceki çalışma engel nedeniyle durdu: {depo.ayar('engel')}. İstek gönderilmedi.")
         return 3
     ist = Istemci(a.aralik, time.monotonic() + a.sure * 60)
-    sayac = {"indirilen": 0, "hata": 0}
+    sayac = {"indirilen": 0, "hata": 0, "cop": 0, "suzgecsiz": set()}
     kod, sonuc, devam = 0, "Tarama tamamlandı", False
     try:
         calistir(ist, depo, a.yil, turler, sayac, a.deneme)
