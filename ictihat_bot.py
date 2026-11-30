@@ -694,13 +694,31 @@ def calistir(ist: Istemci, depo: Depo, yil: int, turler: list[str], sayac: dict,
         for tur in turler:
             veri = ist.ara(tur, ilk, son, 1, sorgu)
             log(f"{tur}: servisin bildirdiği {yil} toplamı: {veri.get('total')}")
-            for k in (veri.get("emsalKararList") or [])[:3]:
-                t = karar_tarihi(k)
-                if not t or t.year != yil:
-                    raise Ara("Deneme: tarih süzgeci beklendiği gibi çalışmıyor")
-                depo.db.execute("INSERT OR REPLACE INTO karar(id,tur,tarih,kunye) VALUES(?,?,?,?)",
-                                (str(k["documentId"]), tur, t.isoformat(),
-                                 json.dumps(k, ensure_ascii=False)))
+            # Örnekler, metni indirilecek kararlardan seçilir ("elinizde var" olanlar sayılmaz).
+            secilen: list[tuple] = []
+            sayfa_verisi, sayfa = veri, 1
+            while True:
+                for k in sayfa_verisi.get("emsalKararList") or []:
+                    t = karar_tarihi(k)
+                    if not t or t.year != yil:
+                        raise Ara("Deneme: tarih süzgeci beklendiği gibi çalışmıyor")
+                    satir = (str(k["documentId"]), tur, t.isoformat(),
+                             json.dumps(k, ensure_ascii=False))
+                    if len(secilen) < 3 and not elde_var(tur, satir[2], satir[3]):
+                        secilen.append(satir)
+                if len(secilen) >= 3 or sayfa >= 5:
+                    break
+                sayfa += 1
+                sayfa_verisi = ist.ara(tur, ilk, son, sayfa, sorgu)
+            if len(secilen) < 3 and tur == "yargitay":  # ilk sayfalar tümüyle elde olan daireden
+                for k in ist.ara(tur, ilk, son, 1, sorgu, "3. Hukuk Dairesi").get("emsalKararList") or []:
+                    t = karar_tarihi(k)
+                    if len(secilen) < 3 and t and t.year == yil:
+                        secilen.append((str(k["documentId"]), tur, t.isoformat(),
+                                        json.dumps(k, ensure_ascii=False)))
+            # Deneme yinelenebilir: bu türün eski deneme kayıtları yerine seçilenler yazılır.
+            depo.db.execute("DELETE FROM karar WHERE tur=?", (tur,))
+            depo.db.executemany("INSERT INTO karar(id,tur,tarih,kunye) VALUES(?,?,?,?)", secilen)
             bekleyenleri_indir(ist, depo, sayac, parti, 3, tur)
             liste = veri.get("emsalKararList") or []
             if liste:
@@ -761,6 +779,10 @@ def main(argv=None) -> int:
         p.error("türler: yargitay, bam")
     if a.uzak and not shutil.which("rclone"):
         p.error("rclone kurulu değil")
+    if a.deneme and a.uzak and not a.uzak.rstrip("/").endswith("_deneme"):
+        p.error("--deneme yalnız adı _deneme ile biten bir hedefle kullanılır")
+    if a.deneme and not a.uzak and a.kok == "calisma":
+        a.kok = "calisma_deneme"
     depo = Depo(Path(a.kok), a.uzak)
     if a.engeli_temizle:
         depo.ayar_yaz("engel", None)
