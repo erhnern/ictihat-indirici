@@ -297,6 +297,7 @@ class Depo:
         self.kok, self.uzak = kok, uzak
         self.cikti, self.durum = kok / "cikti", kok / "durum"
         self.parcalar = kok / "parcalar"
+        self.ham = kok / "ham"
         self.cikti.mkdir(parents=True, exist_ok=True)
         self.durum.mkdir(parents=True, exist_ok=True)
         self.dbyolu = self.durum / "durum.sqlite"
@@ -304,6 +305,8 @@ class Depo:
             self._durumu_al()
         self.db = sqlite3.connect(self.dbyolu)
         self.db.executescript(SEMA)  # eski sürümün karar tablosu ve ilerlemesi aynen kullanılır
+        if "ham" not in [r[1] for r in self.db.execute("PRAGMA table_info(karar)")]:
+            self.db.execute("ALTER TABLE karar ADD COLUMN ham INTEGER DEFAULT 0")
         self.db.executemany("INSERT OR IGNORE INTO daire VALUES('yargitay',?)",
                             [(a,) for a in YARGITAY_DAIRELERI])
         for tur, kunye in self.db.execute("SELECT tur, kunye FROM karar").fetchall():
@@ -338,15 +341,23 @@ class Depo:
         for klasor, kayitlar in self.tampon.items():
             self.sira += 1
             yol = self.cikti / klasor / f"{damga}-{self.sira:04d}-{os.urandom(3).hex()}.jsonl.gz"
-            jsonl_yaz(yol, kayitlar)
+            temiz = [{a: v for a, v in k.items() if a != "_ham"} for k in kayitlar]
+            # kaynaktan geldiği haliyle belge (base64): metin dönüşümü sonradan yinelenebilsin
+            jsonl_yaz(self.ham / yol.relative_to(self.cikti),
+                      [{"id": k["id"], "mime": k["mime"], "ham_base64": k["_ham"]} for k in kayitlar])
+            jsonl_yaz(yol, temiz)
             # parça dosyası, kaynak dosyayla aynı göreli yolu taşır
             jsonl_yaz(self.parcalar / yol.relative_to(self.cikti),
-                      [p for k in kayitlar for p in parca_kayitlari(k)])
+                      [p for k in temiz for p in parca_kayitlari(k)])
         for klasor, kayitlar in self.tampon.items():
-            self.db.executemany("UPDATE karar SET indi=1 WHERE id=?", [(k["id"],) for k in kayitlar])
+            self.db.executemany("UPDATE karar SET indi=1, ham=1 WHERE id=?", [(k["id"],) for k in kayitlar])
         self.tampon.clear()
         self.db.commit()
         if self.uzak:
+            if any(self.ham.rglob("*.gz")):
+                r = self._rclone("move", str(self.ham), f"{self.uzak}/ham")
+                if r.returncode:
+                    raise SystemExit("Ham belgelerin Drive'a yüklenmesi başarısız; durum yüklenmedi.")
             if any(self.cikti.rglob("*.gz")):
                 r = self._rclone("move", str(self.cikti), f"{self.uzak}/veri")
                 if r.returncode:
@@ -661,7 +672,8 @@ def bekleyenleri_indir(ist: Istemci, depo: Depo, sayac: dict, parti: int, sinir:
                  "kesinlesme": k.get("kesinlesmeDurumu"),
                  "kaynak": f"https://mevzuat.adalet.gov.tr/ictihat/{kid}",
                  "mime": mime, "indirildi": datetime.now(TR).isoformat(timespec="seconds"),
-                 "mukerrer_anahtari": karar_anahtari(tur, k, tarih)}
+                 "mukerrer_anahtari": karar_anahtari(tur, k, tarih),
+                 "_ham": veri["content"]}
         if "html" in mime:
             ham_html = ham.decode("utf-8", "replace")
             kayit["metin"] = metne_cevir(ham_html)
@@ -751,6 +763,8 @@ def ozet(depo: Depo, sayac: dict, sonuc: str) -> str:
             "SELECT tur, ay, beklenen, bulunan FROM pencere WHERE daire='*' AND bulunan<beklenen "
             "ORDER BY tur, ay"):
         satir.append(f"EKSİK PENCERE {tur} {ay}: servis {beklenen}, listelenen {bulunan}")
+    hamsiz = depo.db.execute("SELECT COUNT(*) FROM karar WHERE indi=1 AND ham=0").fetchone()[0]
+    satir.append(f"Ham kopyası olmayan (önceki sürümle inen): {hamsiz}")
     anahtarlar: dict[str, int] = {}
     atlanan_elde = sum(elde_var(*r) for r in depo.db.execute(
         "SELECT tur, tarih, kunye FROM karar WHERE indi=0"))
