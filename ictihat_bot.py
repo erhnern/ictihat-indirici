@@ -52,7 +52,8 @@ def karar_tarihi(k: dict) -> date | None:
 
 class Istemci:
     def __init__(self, aralik: float, bitis: float, oturum=None, uyu=time.sleep):
-        self.aralik = max(aralik, EN_AZ_ARALIK)
+        self.aralik = self.taban = max(aralik, EN_AZ_ARALIK)
+        self.basarili = 0
         self.bitis, self.uyu, self.son = bitis, uyu, 0.0
         self.s = oturum or requests.Session()
         depo = os.getenv("GITHUB_REPOSITORY", "ictihat-indirici")
@@ -90,6 +91,7 @@ class Istemci:
                     raise Ara("Art arda 5 kez HTTP 429 (hız sınırı)")
                 ra = r.headers.get("Retry-After", "")
                 self.aralik = min(self.aralik * 1.25, 30)
+                self.basarili = 0
                 log(f"Hız sınırı; aralık {self.aralik:.1f} sn")
                 self.bekle(max(int(ra) if ra.isdigit() else 0, 60))
                 continue
@@ -114,6 +116,10 @@ class Istemci:
                 raise Engel("Doğrulama (captcha) istendi")
             if meta.get("FMTY") == "ERROR":
                 raise KayitHatasi(str(meta.get("FMTE", "servis hatası"))[:200])
+            self.basarili += 1
+            if self.basarili >= 100:  # 100 sorunsuz istekten sonra yavaşça eski hıza dön
+                self.basarili = 0
+                self.aralik = max(self.taban, self.aralik * 0.9)
             return cevap.get("data") or {}
 
     def ara(self, tur: str, gun1: date, gun2: date, sayfa: int, sorgu: str) -> dict:
