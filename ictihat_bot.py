@@ -27,6 +27,24 @@ YARGITAY_DAIRELERI = ([f"{i}. Hukuk Dairesi" for i in range(1, 24)]
                       + ["Hukuk Genel Kurulu", "Ceza Genel Kurulu", "Büyük Genel Kurulu"])
 
 
+# Kullanıcının elinde olan kararlar: bu dairede verilen tarihten SONRAKİ kararların metni
+# indirilmez (o günün kendisi indirilir). Listeleme ve sayı kontrolü değişmez; kural
+# kaldırılırsa bu kararlar sonraki çalışmada indirilir.
+ELDE_OLAN = {("yargitay", "9. Hukuk Dairesi"): "2026-04-17"}
+
+
+def elde_var(tur: str, tarih: str, kunye: str) -> bool:
+    ad = sade(json.loads(kunye).get("birimAdi"))
+    return any(t == tur and sade(daire) == ad and tarih > sinir_tarihi
+               for (t, daire), sinir_tarihi in ELDE_OLAN.items())
+
+
+# Önce ve arama kelimesi uygulanmadan alınacak: (tür, daire, yılın başı ... bu gün dahil)
+ONCELIKLI = [("yargitay", "9. Hukuk Dairesi", (4, 17))]
+# Servis kelimesiz aramayı kabul etmezse geniş kelimelerin birleşimi kullanılır.
+YEDEK_KELIMELER = ["karar", "dava", "mahkeme", "daire", "hüküm"]
+
+
 class Engel(Exception):
     """Site erişimi reddetti: kullanıcı bakana kadar yeniden denenmez."""
 
@@ -83,6 +101,71 @@ def cop_nedeni(ham_html: str, metin: str) -> str | None:
     if len(metin) < 600 and _COP_METIN.search(metin):
         return "hata/engel metni"
     return None
+
+
+PARCA_HEDEF, PARCA_BINDIRME = 1200, 200  # karakter
+
+
+def parcala(metin: str, hedef: int = PARCA_HEDEF, bindirme: int = PARCA_BINDIRME) -> list[str]:
+    """Metni anlam araması için paragraf/cümle sınırlarından böler; hiçbir bölümü atmaz.
+
+    Her parça en çok `hedef` karakterdir; ardışık parçalar son birim(ler)i paylaşır.
+    """
+    birimler: list[str] = []
+    for paragraf in (p.strip() for p in metin.split("\n")):
+        if not paragraf:
+            continue
+        adaylar = [paragraf] if len(paragraf) <= hedef else re.split(r"(?<=[.!?;:])\s+", paragraf)
+        for c in adaylar:
+            while len(c) > hedef:  # noktalamasız çok uzun bölüm: boşluktan kes
+                kes = c.rfind(" ", 0, hedef + 1)
+                kes = kes if kes > hedef // 2 else hedef
+                birimler.append(c[:kes].strip())
+                c = c[kes:].strip()
+            if c:
+                birimler.append(c)
+    parcalar: list[str] = []
+    simdiki: list[str] = []
+    for b in birimler:
+        if simdiki and len("\n".join([*simdiki, b])) > hedef:
+            parcalar.append("\n".join(simdiki))
+            kuyruk: list[str] = []
+            for o in reversed(simdiki):
+                if len("\n".join([o, *kuyruk])) > bindirme:
+                    break
+                kuyruk.insert(0, o)
+            simdiki = kuyruk if len("\n".join([*kuyruk, b])) <= hedef else []
+        simdiki.append(b)
+    if simdiki:
+        parcalar.append("\n".join(simdiki))
+    return parcalar
+
+
+def parca_kayitlari(k: dict) -> list[dict]:
+    parcalar = parcala(k.get("metin") or "")
+    tarih = ".".join(reversed(k["tarih"].split("-")))
+    mahkeme = k.get("mahkeme") or ""
+    if k["tur"] == "yargitay" and not mahkeme.startswith("Yargıtay"):
+        mahkeme = f"Yargıtay {mahkeme}".strip()
+    baslik = f"{mahkeme}, E. {k.get('esas_no')}, K. {k.get('karar_no')}, T. {tarih}"
+    ortak_alan = {a: k.get(a) for a in ("tur", "mahkeme", "esas_no", "karar_no", "tarih", "kaynak",
+                                        "mukerrer_anahtari", "metin_sha256")}
+    return [{"parca_id": f"{k['id']}#{n:03d}", "karar_id": k["id"], "sira": n,
+             "parca_sayisi": len(parcalar), "metin": m, "gomme_metni": f"{baslik}\n\n{m}",
+             **ortak_alan} for n, m in enumerate(parcalar, 1)]
+
+
+def jsonl_yaz(yol: Path, satirlar: list[dict]) -> None:
+    yol.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(yol, "wt", encoding="utf-8") as f:
+        for satir in satirlar:
+            f.write(json.dumps(satir, ensure_ascii=False) + "\n")
+
+
+def parca_dosyasi_yaz(kaynak: Path, hedef: Path) -> None:
+    with gzip.open(kaynak, "rt", encoding="utf-8") as f:
+        kayitlar = [json.loads(s) for s in f]
+    jsonl_yaz(hedef, [p for k in kayitlar for p in parca_kayitlari(k)])
 
 
 def sade(s: str | None) -> str:
@@ -183,6 +266,8 @@ class Istemci:
                 "kararTarihiStart": f"{gun1.isoformat()}T00:00:00.000Z",
                 "kararTarihiEnd": f"{gun2.isoformat()}T23:59:59.999Z",
                 "sortFields": ["KARAR_TARIHI"], "sortDirection": yon}
+        if sorgu is None:  # kelimesiz arama
+            del veri["phrase"]
         if birim:
             veri["birimAdi"] = birim
         return self.post("searchDocuments", {"paging": True, "data": veri})
@@ -211,6 +296,7 @@ class Depo:
     def __init__(self, kok: Path, uzak: str | None):
         self.kok, self.uzak = kok, uzak
         self.cikti, self.durum = kok / "cikti", kok / "durum"
+        self.parcalar = kok / "parcalar"
         self.cikti.mkdir(parents=True, exist_ok=True)
         self.durum.mkdir(parents=True, exist_ok=True)
         self.dbyolu = self.durum / "durum.sqlite"
@@ -252,10 +338,10 @@ class Depo:
         for klasor, kayitlar in self.tampon.items():
             self.sira += 1
             yol = self.cikti / klasor / f"{damga}-{self.sira:04d}-{os.urandom(3).hex()}.jsonl.gz"
-            yol.parent.mkdir(parents=True, exist_ok=True)
-            with gzip.open(yol, "wt", encoding="utf-8") as f:
-                for k in kayitlar:
-                    f.write(json.dumps(k, ensure_ascii=False) + "\n")
+            jsonl_yaz(yol, kayitlar)
+            # parça dosyası, kaynak dosyayla aynı göreli yolu taşır
+            jsonl_yaz(self.parcalar / yol.relative_to(self.cikti),
+                      [p for k in kayitlar for p in parca_kayitlari(k)])
         for klasor, kayitlar in self.tampon.items():
             self.db.executemany("UPDATE karar SET indi=1 WHERE id=?", [(k["id"],) for k in kayitlar])
         self.tampon.clear()
@@ -265,9 +351,39 @@ class Depo:
                 r = self._rclone("move", str(self.cikti), f"{self.uzak}/veri")
                 if r.returncode:
                     raise SystemExit("Drive'a yükleme başarısız; durum yüklenmedi.")
+            if any(self.parcalar.rglob("*.gz")):
+                r = self._rclone("move", str(self.parcalar), f"{self.uzak}/parcalar")
+                if r.returncode:
+                    raise SystemExit("Parçaların Drive'a yüklenmesi başarısız; durum yüklenmedi.")
             r = self._rclone("copyto", str(self.dbyolu), f"{self.uzak}/_durum/durum.sqlite")
             if r.returncode:
                 raise SystemExit("Durum dosyası Drive'a yüklenemedi.")
+
+    def eksik_parcalari_uret(self) -> int:
+        """Parçası olmayan eski veri dosyaları (önceki sürüm) için siteye gitmeden parça üretir."""
+        if not self.uzak:
+            eksik = [y for y in self.cikti.rglob("*.gz")
+                     if not (self.parcalar / y.relative_to(self.cikti)).exists()]
+            for y in eksik:
+                parca_dosyasi_yaz(y, self.parcalar / y.relative_to(self.cikti))
+            return len(eksik)
+
+        def liste(alt: str) -> set[str]:
+            r = self._rclone("lsf", "-R", "--files-only", f"{self.uzak}/{alt}")
+            if r.returncode not in (0, 3):
+                raise SystemExit(f"Drive okunamadı: {alt}")
+            return {x for x in r.stdout.splitlines() if x.endswith(".jsonl.gz")}
+
+        eksik = sorted(liste("veri") - liste("parcalar"))
+        gecici = self.kok / "eski_veri"
+        for ad in eksik:
+            if self._rclone("copyto", f"{self.uzak}/veri/{ad}", str(gecici / ad)).returncode:
+                raise SystemExit("Eski veri dosyası alınamadı.")
+            parca_dosyasi_yaz(gecici / ad, self.parcalar / ad)
+            (gecici / ad).unlink()
+        if eksik and self._rclone("move", str(self.parcalar), f"{self.uzak}/parcalar").returncode:
+            raise SystemExit("Parçaların Drive'a yüklenmesi başarısız.")
+        return len(eksik)
 
     def ayar(self, ad: str) -> str | None:
         r = self.db.execute("SELECT deger FROM ayar WHERE ad=?", (ad,)).fetchone()
@@ -462,14 +578,65 @@ def daire_suzgeci_dene(ist: Istemci, tur: str, ilk: date, son: date, sorgu: str,
     return tamam
 
 
+def kelimesiz_yokla(ist: Istemci, tur: str, daire: str, gun1: date, gun2: date):
+    """(kullanılabilir kelimesiz sorgu ya da 'yok', onun toplamı, 'karar' ile toplam)."""
+    kararli = ist.ara(tur, gun1, gun2, 1, "karar", daire).get("total", 0)
+    for aday in (None, ""):
+        try:
+            toplam = ist.ara(tur, gun1, gun2, 1, aday, daire).get("total", 0)
+        except KayitHatasi:
+            continue
+        if toplam > 0 and toplam >= kararli:
+            log(f"{daire} {gun1}..{gun2}: kelimesiz arama KABUL EDİLDİ: {toplam} sonuç "
+                f"('karar' ile {kararli})")
+            return aday, toplam, kararli
+    log(f"UYARI: {daire}: KELİMESİZ ARAMA YAPILAMADI ('karar' ile {kararli}). Geniş kelimelerin "
+        "birleşimi kullanılacak; bu, filtresiz tam liste garantisi vermez.")
+    return "yok", 0, kararli
+
+
+def oncelikli_indir(ist: Istemci, depo: Depo, tur: str, daire: str, son: tuple, yil: int,
+                    sayac: dict, parti: int, bugun: date) -> None:
+    bitis = min(date(yil, *son), bugun)
+    anahtar = f"oncelik:{daire}"
+    satir = pencere_satiri(depo, tur, anahtar, daire)
+    if vadesi_geldi(satir, bitis, bugun):
+        # yılın ilk günü saat dilimi kaymasıyla bir önceki güne düşebilir
+        gun1 = date(yil - 1, 12, 31)
+        sorgu, beklenen, _ = kelimesiz_yokla(ist, tur, daire, gun1, bitis)
+        kelimeler = YEDEK_KELIMELER if sorgu == "yok" else [sorgu]
+        onceki = 0
+        for kelime in kelimeler:
+            # her kelime ayrı sayılır; kimlikler aynı anahtar altında birleşir
+            pencereyi_listele(ist, depo, tur, anahtar, daire, gun1, bitis, kelime, yil)
+            n = depo.db.execute("SELECT COUNT(*) FROM gorulen WHERE tur=? AND ay=?",
+                                (tur, anahtar)).fetchone()[0]
+            if sorgu == "yok":
+                log(f"{daire}: '{kelime}' ile {n - onceki} yeni karar (birleşim {n})")
+            onceki = n
+        beklenen = beklenen or onceki
+        pencere_yaz(depo, tur, anahtar, daire, beklenen, onceki)
+        log(f"{daire} öncelikli liste: {onceki}" + (f"/{beklenen}" if sorgu != "yok" else
+                                                    " (toplam doğrulanamıyor)"))
+        if onceki >= beklenen:
+            depo.db.execute("DELETE FROM gorulen WHERE tur=? AND ay=?", (tur, anahtar))
+            depo.db.commit()
+    bekleyenleri_indir(ist, depo, sayac, parti, None, tur,
+                       yalniz=(sade(daire), bitis.isoformat()))
+
+
 def bekleyenleri_indir(ist: Istemci, depo: Depo, sayac: dict, parti: int, sinir: int | None,
-                       tur: str) -> None:
+                       tur: str, yalniz: tuple | None = None) -> None:
     satirlar = depo.db.execute(
         "SELECT id,tarih,kunye FROM karar WHERE indi=0 AND deneme<5 AND tur=? "
         "ORDER BY tarih DESC", (tur,)).fetchall()
     tamponda = {k["id"] for liste in depo.tampon.values() for k in liste}
     denenen = sayac.setdefault("denenen", set())
     satirlar = [r for r in satirlar if r[0] not in tamponda and r[0] not in denenen]
+    satirlar = [r for r in satirlar if not elde_var(tur, r[1], r[2])]
+    if yalniz:
+        satirlar = [r for r in satirlar if r[1] <= yalniz[1]
+                    and sade(json.loads(r[2]).get("birimAdi")) == yalniz[0]]
     ust_uste = cop_ust_uste = 0
     for kid, tarih, kunye in satirlar[:sinir]:
         denenen.add(kid)
@@ -538,8 +705,18 @@ def calistir(ist: Istemci, depo: Depo, yil: int, turler: list[str], sayac: dict,
             liste = veri.get("emsalKararList") or []
             if liste:
                 daire_suzgeci_dene(ist, tur, ilk, son, sorgu, liste[0])
+        for tur, daire, son_gun in ONCELIKLI:
+            if tur in turler:
+                kelimesiz_yokla(ist, tur, daire, date(yil - 1, 12, 31),
+                                min(date(yil, *son_gun), bugun))
         return
-    for tur in turler:  # önce kalan kuyruk
+    for tur, daire, son_gun in ONCELIKLI:
+        if tur in turler:
+            try:
+                oncelikli_indir(ist, depo, tur, daire, son_gun, yil, sayac, parti, bugun)
+            except (SuzgecCalismiyor, KayitHatasi) as e:
+                log(f"UYARI: {daire} öncelikli taraması yapılamadı: {e}. Genel taramaya geçiliyor.")
+    for tur in turler:  # sonra kalan kuyruk
         bekleyenleri_indir(ist, depo, sayac, parti, None, tur)
     for ay, gun1, gun2 in ay_pencereleri(yil, bugun):
         for tur in turler:
@@ -557,6 +734,9 @@ def ozet(depo: Depo, sayac: dict, sonuc: str) -> str:
             "ORDER BY tur, ay"):
         satir.append(f"EKSİK PENCERE {tur} {ay}: servis {beklenen}, listelenen {bulunan}")
     anahtarlar: dict[str, int] = {}
+    atlanan_elde = sum(elde_var(*r) for r in depo.db.execute(
+        "SELECT tur, tarih, kunye FROM karar WHERE indi=0"))
+    satir.append(f"Elinizde olduğu için metni indirilmeyen: {atlanan_elde}")
     for tur, tarih, kunye in depo.db.execute("SELECT tur, tarih, kunye FROM karar"):
         a = karar_anahtari(tur, json.loads(kunye), tarih)
         if a:
@@ -590,6 +770,9 @@ def main(argv=None) -> int:
     ist = Istemci(a.aralik, time.monotonic() + a.sure * 60)
     sayac = {"indirilen": 0, "hata": 0, "cop": 0, "suzgecsiz": set()}
     kod, sonuc, devam = 0, "Tarama tamamlandı", False
+    n = depo.eksik_parcalari_uret()
+    if n:
+        log(f"Önceki veri dosyalarından parça üretildi: {n} dosya")
     try:
         calistir(ist, depo, a.yil, turler, sayac, a.deneme)
         if a.deneme and (sayac["hata"] or sayac["indirilen"] < 3 * len(turler)):
