@@ -1,0 +1,8 @@
+calisma/
+durum/
+cikti/
+*.sqlite
+*.gz
+*.log
+__pycache__/
+rclone.conf
