@@ -20,6 +20,7 @@ TURLER = {"yargitay": "YARGITAYKARARI", "bam": "ISTINAFHUKUK"}
 TR = timezone(timedelta(hours=3))
 EN_AZ_ARALIK = 3.0
 EN_COK_ARALIK = 30.0
+NABIZ_SN = 600  # bu aralıkla durum günlüğe yazılır ve Drive'a kaydedilir
 BOL_ESIGI = 500  # bundan çok sonuçlu pencere ikiye bölünür (derin sayfalamadan kaçınmak için)
 # Başlangıç listesi; sonuçlarda görülen yeni daire adları kendiliğinden eklenir.
 YARGITAY_DAIRELERI = ([f"{i}. Hukuk Dairesi" for i in range(1, 24)]
@@ -191,6 +192,8 @@ class Istemci:
     def __init__(self, aralik: float, bitis: float, oturum=None, uyu=time.sleep):
         self.aralik = self.taban = max(aralik, EN_AZ_ARALIK)
         self.basarili = 0
+        self.istek_sayisi = 0
+        self.nabiz = None  # her istekten önce çağrılır
         self.bitis, self.uyu, self.son = bitis, uyu, 0.0
         self.s = oturum or requests.Session()
         depo = os.getenv("GITHUB_REPOSITORY", "ictihat-indirici")
@@ -206,6 +209,8 @@ class Istemci:
     def post(self, uc: str, govde: dict) -> dict:
         sinir = hata = 0
         while True:
+            if self.nabiz:
+                self.nabiz()
             if time.monotonic() >= self.bitis:
                 raise Ara("Süre doldu")
             kalan = self.son + self.aralik - time.monotonic()
@@ -222,6 +227,7 @@ class Istemci:
                 self.bekle(15 * hata)
                 continue
             self.son = time.monotonic()
+            self.istek_sayisi += 1
             if r.status_code == 429:
                 sinir += 1
                 if sinir >= 5:
@@ -405,6 +411,22 @@ class Depo:
         self.db.commit()
 
 
+def nabiz_kur(ist: Istemci, depo: Depo, sayac: dict, saat=time.monotonic) -> None:
+    """Uzun beklemelerde de ilerleme görünsün ve kesilirse kaybolmasın."""
+    son = [saat()]
+
+    def nabiz() -> None:
+        if saat() - son[0] < NABIZ_SN:
+            return
+        son[0] = saat()
+        depo.kaydet()
+        listelenen = depo.db.execute("SELECT COUNT(*) FROM karar").fetchone()[0]
+        log(f"Durum: istek {ist.istek_sayisi}, listelenen {listelenen}, bu çalışmada indirilen "
+            f"{sayac['indirilen']}, aralık {ist.aralik:.1f} sn. Kaydedildi.")
+
+    ist.nabiz = nabiz
+
+
 def sorgu_belirle(ist: Istemci, bas: date, bit: date) -> str:
     """Boş sorgu kabul edilirse onu kullanır; edilmezse 'karar' kelimesine döner."""
     try:
@@ -443,7 +465,8 @@ def sayfayi_isle(depo: Depo, tur: str, ay: str, daire: str, liste: list, gun1: d
 
 
 def pencereyi_listele(ist: Istemci, depo: Depo, tur: str, ay: str, daire: str, gun1: date,
-                      gun2: date, sorgu: str, yil: int, hedef: int | None = None) -> None:
+                      gun2: date, sorgu: str, yil: int, hedef: int | None = None,
+                      sonra=None) -> None:
     """Pencereyi listeler; büyükse tarihçe böler, eksik kalırsa ters sırayla bir kez daha tarar.
 
     hedef verilirse (genel tamamlama) ayda o kadar farklı kimlik görülünce erken durur.
@@ -464,11 +487,13 @@ def pencereyi_listele(ist: Istemci, depo: Depo, tur: str, ay: str, daire: str, g
             if sayfa == 1 and yon == "asc" and toplam > BOL_ESIGI and gun1 < gun2:
                 orta = gun1 + (gun2 - gun1) // 2
                 for a, z in ((orta + timedelta(days=1), gun2), (gun1, orta)):
-                    pencereyi_listele(ist, depo, tur, ay, daire, a, z, sorgu, yil, hedef)
+                    pencereyi_listele(ist, depo, tur, ay, daire, a, z, sorgu, yil, hedef, sonra)
                 return
             onceki = len(pencerede)
             pencerede.update(str(k.get("documentId")) for k in liste if k.get("documentId"))
             depo.db.commit()
+            if sonra:  # bu sayfadakiler, listenin bitmesi beklenmeden indirilir
+                sonra()
             if len(pencerede) >= toplam or not liste:
                 return
             if hedef is not None and ayda_gorulen() >= hedef:
@@ -547,7 +572,9 @@ def ayi_tara(ist: Istemci, depo: Depo, tur: str, ay: str, gun1: date, gun2: date
                 sayfayi_isle(depo, tur, ay, daire, ilk.get("emsalKararList") or [], gun1, gun2, yil)
                 beklenen = ilk.get("total", 0)
                 if beklenen > len(ilk.get("emsalKararList") or []):
-                    pencereyi_listele(ist, depo, tur, ay, daire, gun1, gun2, sorgu, yil)
+                    pencereyi_listele(ist, depo, tur, ay, daire, gun1, gun2, sorgu, yil,
+                                      sonra=lambda: bekleyenleri_indir(
+                                          ist, depo, sayac, parti, None, tur))
             except SuzgecCalismiyor as e:
                 log(f"UYARI: {tur} daire süzgeci çalışmıyor ({e}); bu çalışmada genel arama kullanılacak.")
                 sayac["suzgecsiz"].add(tur)
@@ -563,7 +590,8 @@ def ayi_tara(ist: Istemci, depo: Depo, tur: str, ay: str, gun1: date, gun2: date
 
     if say() < toplam:  # daire aramasının getirmedikleri
         log(f"{tur} {ay}: daire aramaları sonrası {say()}/{toplam}; genel aramayla tamamlanıyor.")
-        pencereyi_listele(ist, depo, tur, ay, GENEL, gun1, gun2, sorgu, yil, hedef=toplam)
+        pencereyi_listele(ist, depo, tur, ay, GENEL, gun1, gun2, sorgu, yil, hedef=toplam,
+                          sonra=lambda: bekleyenleri_indir(ist, depo, sayac, parti, None, tur))
     bulunan = say()
     pencere_yaz(depo, tur, ay, "*", toplam, bulunan)
     if bulunan < toplam:
@@ -610,6 +638,11 @@ def oncelikli_indir(ist: Istemci, depo: Depo, tur: str, daire: str, son: tuple, 
                     sayac: dict, parti: int, bugun: date) -> None:
     bitis = min(date(yil, *son), bugun)
     anahtar = f"oncelik:{daire}"
+
+    def indir() -> None:
+        bekleyenleri_indir(ist, depo, sayac, parti, None, tur,
+                           yalniz=(sade(daire), bitis.isoformat()))
+
     satir = pencere_satiri(depo, tur, anahtar, daire)
     if vadesi_geldi(satir, bitis, bugun):
         # yılın ilk günü saat dilimi kaymasıyla bir önceki güne düşebilir
@@ -619,7 +652,7 @@ def oncelikli_indir(ist: Istemci, depo: Depo, tur: str, daire: str, son: tuple, 
         onceki = 0
         for kelime in kelimeler:
             # her kelime ayrı sayılır; kimlikler aynı anahtar altında birleşir
-            pencereyi_listele(ist, depo, tur, anahtar, daire, gun1, bitis, kelime, yil)
+            pencereyi_listele(ist, depo, tur, anahtar, daire, gun1, bitis, kelime, yil, sonra=indir)
             n = depo.db.execute("SELECT COUNT(*) FROM gorulen WHERE tur=? AND ay=?",
                                 (tur, anahtar)).fetchone()[0]
             if sorgu == "yok":
@@ -632,8 +665,7 @@ def oncelikli_indir(ist: Istemci, depo: Depo, tur: str, daire: str, son: tuple, 
         if onceki >= beklenen:
             depo.db.execute("DELETE FROM gorulen WHERE tur=? AND ay=?", (tur, anahtar))
             depo.db.commit()
-    bekleyenleri_indir(ist, depo, sayac, parti, None, tur,
-                       yalniz=(sade(daire), bitis.isoformat()))
+    indir()
 
 
 def bekleyenleri_indir(ist: Istemci, depo: Depo, sayac: dict, parti: int, sinir: int | None,
@@ -809,6 +841,7 @@ def main(argv=None) -> int:
     n = depo.eksik_parcalari_uret()
     if n:
         log(f"Önceki veri dosyalarından parça üretildi: {n} dosya")
+    nabiz_kur(ist, depo, sayac)
     try:
         calistir(ist, depo, a.yil, turler, sayac, a.deneme)
         if a.deneme and (sayac["hata"] or sayac["indirilen"] < 3 * len(turler)):
